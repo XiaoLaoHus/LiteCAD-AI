@@ -1,6 +1,6 @@
 # LiteCAD-AI
 
-LiteCAD-AI 是一组使用 [MitCad](https://github.com/mitcad/Mitcad) 的 Python 命令行工具，用于将 SOLIDWORKS 零件（`.sldprt`）导入为 `.mitcad` 模型，尝试恢复可编辑特征，并验证参数修改后的几何结果。
+LiteCAD-AI 使用 [MitCad](https://github.com/mitcad/Mitcad) 创建参数化底板，也能将 SOLIDWORKS 零件（`.sldprt`）导入为 `.mitcad` 模型，尝试恢复可编辑特征。V0.3 支持用一份 JSON 请求依次建模、查询参数和修改尺寸。
 
 工具在副本上操作，保留输入文件。当前仅支持部分特征和数值型毫米参数，无法写回原生 `.sldprt`。
 
@@ -15,6 +15,65 @@ $cli = python tools/prepare_mitcad.py
 if ($LASTEXITCODE -ne 0) { throw 'MitCad 准备失败' }
 & $cli --version
 ```
+
+### 用 JSON 创建四孔底板并改厚
+
+下面的 PowerShell 示例无需输入零件。它创建一块 100 × 60 × 10 mm 的底板，四角半径为 5 mm，带四个直径 8 mm 的通孔。随后查询尺寸，把这块板的厚度参数 `d3` 改为 12 mm，并保存两个版本。每次运行请给 `--out` 指定一个新目录。
+
+```powershell
+@'
+{
+  "version": "0.3",
+  "steps": [
+    {
+      "id": "plate1", "op": "plate",
+      "width": 100, "height": 60, "thickness": 10, "fillet": 5,
+      "holes": {"diameter": 8, "centers": [[10,10],[90,10],[10,50],[90,50]]}
+    },
+    {"id": "dims", "op": "inspect", "model": "@plate1"},
+    {"id": "rev", "op": "edit", "model": "@plate1", "set": {"d3": 12}}
+  ]
+}
+'@ | python tools/litecad.py --cli "$cli" --out local/board
+if ($LASTEXITCODE -ne 0) { throw '底板任务失败，请查看输出中的 error 和 summary' }
+$result = Get-Content local/board/result.json -Raw -Encoding utf8 | ConvertFrom-Json
+$result.steps[1].summary.known_numeric_mm_parameters
+$result.steps[2].model
+```
+
+初始模型在 `local/board/plate1/model.mitcad`，改厚后在 `local/board/rev/edited.mitcad`。底板以左下角为 XY 原点，沿 +Z 拉伸，孔中心用毫米坐标 `[x,y]` 表示。`fillet` 和 `holes` 均可省略。圆角半径须小于短边的一半，各孔须等径，孔之间及孔与外轮廓之间都须留有间隙。
+
+### 用 JSON 导入并查看参数
+
+将 `$part` 换成自己的零件路径。含中文路径的请求建议保存为 UTF-8 文件，再用 `--request` 读取。
+
+```powershell
+$part = 'D:\Parts\plate.sldprt'
+New-Item -ItemType Directory -Force local | Out-Null
+@{
+  version = '0.3'
+  steps = @(
+    @{ id = 'part'; op = 'recover'; input = $part }
+    @{ id = 'dims'; op = 'inspect'; model = '@part' }
+  )
+} | ConvertTo-Json -Depth 5 | Set-Content local/request.json -Encoding utf8
+python tools/litecad.py --cli "$cli" --request local/request.json --out local/part
+```
+
+查看 `local/part/result.json`。第一步的 `summary.after` 说明恢复情况，第二步的 `summary.known_numeric_mm_parameters` 列出可识别的数值型毫米参数。不同模型的参数名和作用各异，改参前请核对尺寸含义。
+
+| 操作 | 输入 | 成功输出 |
+| --- | --- | --- |
+| `plate` | 宽、高、厚，可选圆角和孔 | `model.mitcad` |
+| `recover` | `input` 指定 SLDPRT 文件 | `model.mitcad`，可能只有实体 |
+| `inspect` | `model` 指定模型 | 参数清单，无新模型 |
+| `edit` | `model`、非空的 `set` 参数表，可选 `keep_through: true` | `edited.mitcad` |
+
+请求中的 `version` 必须是字符串 `"0.3"`。`steps` 按顺序执行，每步用唯一的 `id` 作为子目录名。`model` 可填已有模型路径或 `@步骤名`，只能引用前面生成模型的步骤。相对路径以启动命令的工作目录为准。
+
+退出码 `0` 表示全部成功。`1` 表示步骤执行或结果写入失败，保留已完成步骤，后续步骤停止。`2` 表示输入格式或输出目录检查失败。请以标准输出中的 JSON 为准，只有 `ok=true` 且 `model` 非空的步骤才提供可用模型。失败步骤的文件仅供诊断。
+
+## 单步命令
 
 ### 导入零件
 
@@ -35,7 +94,9 @@ Get-Content local/import/summary.json -Encoding utf8
 | `no_solid` | 导入检查通过，但没有实体 |
 | `failed` | 导入或检查失败，请查看原因 |
 
-工具保留常规导入结果 `original.mitcad`。当配置表可能阻碍特征回放时，工具会尝试适配临时副本，并比对配置、特征状态、实体数量、体积、面积、质心和包围盒。通过检查才会采用恢复结果，否则保留常规导入结果。最终选择的模型为 `model.mitcad`。
+工具保留常规导入结果 `original.mitcad`。若只得到实体，工具会按条件在临时副本上依次尝试配置表适配和旧版拉伸、切除记录适配。恢复时比对配置、特征状态、实体数量、体积、面积、质心和包围盒。旧版拉伸路径还要求单实体、面数和边数一致，并检查重开后的几何有效性。无法确认时保留常规导入结果。最终模型为 `model.mitcad`。
+
+`summary.json` 中的 `strategy` 表示采用的路径，`attempts` 记录尝试及拒绝原因。检测到特征后仍需验证具体改参，完整特征树和配置关系可能缺失。
 
 ### 查看并修改参数
 

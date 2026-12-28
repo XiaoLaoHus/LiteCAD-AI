@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = "0.2"
+VERSION = "0.3"
 SOLID_HINTS = ("extrude", "revolve", "hole", "fillet", "chamfer", "sweep", "loft",
                "shell", "draft", "cut", "boss", "pattern", "mirror")
 
@@ -133,11 +133,76 @@ def _geom_diff(want, got):
                 return f"body {i} {label} mismatch: {gv!r} vs {wv!r} (abs 0.01mm)"
     return None
 
-def _verify_candidate(cli, tpath, out, timeout, base):
+def _positive_finite_solids(doc):
+    for i, b in enumerate(_solids(doc)):
+        try:
+            vol, area = float(b["volume"]), float(b["area"])
+        except (KeyError, TypeError, ValueError):
+            return f"body {i} missing or invalid volume/area"
+        if not (math.isfinite(vol) and math.isfinite(area)) or vol <= 0 or area <= 0:
+            return f"body {i} volume/area not finite and positive (volume={b.get('volume')!r}, area={b.get('area')!r})"
+        bbox = b.get("bbox") if isinstance(b.get("bbox"), dict) else {}
+        if _xyz(b.get("center")) is None or _xyz(bbox.get("min")) is None or _xyz(bbox.get("max")) is None:
+            return f"body {i} non-finite center or bbox"
+    return None
+
+
+def _body_topology(doc):
+    if not isinstance(doc, dict):
+        return None
+    bodies = doc.get("bodies")
+    if not isinstance(bodies, list) or len(bodies) != 1:
+        return None
+    body = bodies[0]
+    if not isinstance(body, dict) or body.get("kind") != "solid":
+        return None
+    nf, ne = body.get("faces"), body.get("edges")
+    if isinstance(nf, bool) or not isinstance(nf, int) or nf <= 0:
+        return None
+    if isinstance(ne, bool) or not isinstance(ne, int) or ne <= 0:
+        return None
+    return (nf, ne)
+
+
+def _single_solid_only(doc):
+    if not isinstance(doc, dict):
+        return False
+    bodies = doc.get("bodies")
+    return isinstance(bodies, list) and len(bodies) == 1 and len(_solids(doc)) == 1
+
+
+def _fill_meta(data, note, meta):
+    if note and "timeout" in note.lower():
+        meta["timeout"] = True
+    imp = data.get("import") if isinstance(data, dict) and isinstance(data.get("import"), dict) else {}
+    hist = imp.get("history") if isinstance(imp.get("history"), dict) else {}
+    replay = hist.get("replay") if isinstance(hist.get("replay"), dict) else {}
+    rr = replay.get("replay_result")
+    if meta.get("timeout"):
+        meta["replay_status"] = "timeout"
+    elif rr is not None:
+        meta["replay_status"] = rr if isinstance(rr, str) else str(rr)
+    else:
+        meta["replay_status"] = "not_run"
+    feats = hist.get("features") if isinstance(hist.get("features"), list) else []
+    untrans = sum(1 for f in feats if isinstance(f, dict) and not f.get("translated"))
+    meta["history_reason"] = hist.get("reason") or (
+        f"history.replayed={hist.get('replayed')!r}, replay_result={rr!r}, "
+        f"untranslated_history_features={untrans}"
+    )
+
+
+def _verify_candidate(cli, tpath, out, timeout, base, legacy=False, meta=None):
+    if meta is None:
+        meta = {}
+    meta.setdefault("timeout", False)
+    meta.setdefault("replay_status", "not_run")
+    stem = "legacy" if legacy else "candidate"
     cmd = [str(cli), "import-sldprt", "sample.sldprt", "--check", "--json", "--save", "candidate.mitcad"]
     rc, raw, err, note = _run(cmd, tpath, timeout)
-    _save_streams(out, "candidate", raw, err, note)
+    _save_streams(out, stem, raw, err, note)
     data = _load(raw)
+    _fill_meta(data, note, meta)
     cls = _classify(data, rc)
     if cls != "parametric":
         return f"candidate failed parametric gate ({note or f'exit={rc}, class={cls}'})"
@@ -162,6 +227,8 @@ def _verify_candidate(cli, tpath, out, timeout, base):
     if not cand.is_file():
         return "candidate.mitcad not saved"
     irc, iraw, ierr, inote = _run([str(cli), "info", cand.name, "--json"], tpath, timeout)
+    if inote and "timeout" in inote.lower():
+        meta["timeout"] = True
     idata = _load(iraw)
     if irc != 0 or inote or idata is None:
         return f"reopen info failed (exit={irc}, {inote}): {ierr.decode('utf-8', 'replace').strip()[-200:]}"
@@ -174,7 +241,34 @@ def _verify_candidate(cli, tpath, out, timeout, base):
     if _non_solids(idoc):
         return "reopened model has non-solid bodies"
     diff = _geom_diff(want, _solids(idoc))
-    return f"reopened geometry mismatch: {diff}" if diff else None
+    if diff:
+        return f"reopened geometry mismatch: {diff}"
+    if not legacy:
+        return None
+    if not bimp.get("configuration") or not imp.get("configuration") or imp.get("configuration") != bimp.get("configuration"):
+        return f"configuration must be non-empty and equal on both ends: {imp.get('configuration')!r} vs {bimp.get('configuration')!r}"
+    if not _has_active_solid(cdoc) or not _has_active_solid(idoc):
+        return "candidate or reopened model has no enabled solid feature"
+    if not _single_solid_only(cdoc) or not _single_solid_only(idoc):
+        return "legacy candidate requires single solid body and no other bodies"
+    pos_err = _positive_finite_solids(cdoc) or _positive_finite_solids(idoc)
+    if pos_err:
+        return f"candidate geometry not finite/positive: {pos_err}"
+    b_te = _body_topology(bdoc)
+    c_te = _body_topology(cdoc)
+    r_te = _body_topology(idoc)
+    if b_te is None or c_te is None or r_te is None or not (b_te == c_te == r_te):
+        return (f"legacy face/edge counts missing or mismatch: baseline={b_te!r}, "
+                f"candidate={c_te!r}, reopened={r_te!r}")
+    try:
+        from edit_geometry_v02 import check_saved
+    except Exception as exc:
+        return f"cannot import check_saved ({type(exc).__name__}): {exc}"
+    try:
+        meta["check_saved_counts"] = check_saved(cli, tpath / "candidate.mitcad", tpath)
+    except Exception as exc:
+        return f"legacy check_saved failed ({type(exc).__name__}): {exc}"
+    return None
 
 def recover(cli: Path, source: Path, out: Path, timeout=120) -> dict:
     cli, source, out = Path(cli), Path(source), Path(out)
@@ -182,7 +276,8 @@ def recover(cli: Path, source: Path, out: Path, timeout=120) -> dict:
     cli_arg = str(cli.resolve()) if cli.parent != Path(".") or cli.is_file() else str(cli)
     summary = {"sha256": "", "before": "failed", "after": "failed", "changed": False,
                "reason": "", "normalized": 0, "configuration": None, "version": VERSION,
-               "source_version": None}
+               "source_version": None, "legacy_normalized": 0, "strategy": "baseline",
+               "attempts": []}
     try:
         summary["sha256"] = src_sha = _sha256(source)
         sample = out / "sample.sldprt"
@@ -213,28 +308,138 @@ def recover(cli: Path, source: Path, out: Path, timeout=120) -> dict:
         if not has_other:
             summary["reason"] = "solid_only without untranslated other feature; kept original model"
             return summary
+        hist_b = bimp.get("history") if isinstance(bimp.get("history"), dict) else {}
+        hist_b_feats = hist_b.get("features") if isinstance(hist_b.get("features"), list) else []
+        history_has_other = any(isinstance(f, dict) and f.get("kind") == "other feature"
+                                and not f.get("translated") for f in hist_b_feats)
         try:
-            from sw_table import normalize
-            blob, declared = normalize(sample.read_bytes())
+            import sw_table
+            blob, declared = sw_table.normalize(sample.read_bytes())
             summary["normalized"] = int(declared)
-            if not blob or summary["normalized"] <= 0:
-                summary["reason"] = f"normalize matched nothing (declared={summary['normalized']}); kept original"
-                return summary
-            with tempfile.TemporaryDirectory(prefix="recover_v02_") as td:
-                tpath = Path(td)
-                (tpath / "sample.sldprt").write_bytes(blob)
-                why = _verify_candidate(Path(cli_arg), tpath, out, timeout, base or {})
-                if why is not None:
-                    summary["reason"] = f"{why}; kept original model"
-                    return summary
-                shutil.copyfile(tpath / "candidate.mitcad", out / "model.mitcad")
-            summary["after"], summary["changed"] = "parametric", True
-            summary["reason"] = (f"upgraded solid_only to parametric via configuration table normalization "
-                                 f"(normalized={summary['normalized']})")
         except Exception as exc:
+            timed_out = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+            err_reason = f"candidate recovery error ({type(exc).__name__}): {exc}"
+            summary["attempts"].append({
+                "strategy": "configuration", "reject_reason": err_reason,
+                "history_reason": "configuration normalize failed before candidate replay",
+                "replay_status": "timeout" if timed_out else "not_run",
+            })
             shutil.copyfile(original, out / "model.mitcad")
             summary["after"], summary["changed"] = "solid_only", False
-            summary["reason"] = f"candidate recovery error ({type(exc).__name__}): {exc}; kept original model"
+            summary["reason"] = f"{err_reason}; kept original model"
+            return summary
+        if not blob or summary["normalized"] <= 0:
+            first_reason = f"normalize matched nothing (declared={summary['normalized']})"
+            first_timed_out = False
+            summary["attempts"].append({
+                "strategy": "configuration", "reject_reason": first_reason,
+                "history_reason": "configuration candidate not run (normalize match count 0)",
+                "replay_status": "not_run",
+            })
+        else:
+            meta1 = {}
+            try:
+                with tempfile.TemporaryDirectory(prefix="recover_v02_") as td:
+                    tpath = Path(td)
+                    (tpath / "sample.sldprt").write_bytes(blob)
+                    why = _verify_candidate(Path(cli_arg), tpath, out, timeout, base or {}, meta=meta1)
+                    if why is None:
+                        shutil.copyfile(tpath / "candidate.mitcad", out / "model.mitcad")
+            except (subprocess.TimeoutExpired, TimeoutError) as exc:
+                meta1["timeout"] = True
+                why = f"candidate verification timeout ({type(exc).__name__}): {exc}"
+            except Exception as exc:
+                meta1["internal_error"] = True
+                why = f"candidate recovery error ({type(exc).__name__}): {exc}"
+            summary["attempts"].append({
+                "strategy": "configuration", "reject_reason": why,
+                "history_reason": meta1.get("history_reason") or "configuration replay did not report history",
+                "replay_status": "timeout" if meta1.get("timeout") else meta1.get("replay_status", "not_run"),
+            })
+            if why is None:
+                summary["after"], summary["changed"] = "parametric", True
+                summary["strategy"] = "configuration"
+                summary["reason"] = (f"upgraded solid_only to parametric via configuration table normalization "
+                                     f"(normalized={summary['normalized']})")
+                return summary
+            first_reason = why
+            first_timed_out = bool(meta1.get("timeout"))
+            if meta1.get("internal_error") and not first_timed_out:
+                shutil.copyfile(original, out / "model.mitcad")
+                summary["after"], summary["changed"] = "solid_only", False
+                summary["reason"] = f"{first_reason}; kept original model"
+                return summary
+        if first_timed_out or not history_has_other:
+            shutil.copyfile(original, out / "model.mitcad")
+            summary["after"], summary["changed"] = "solid_only", False
+            summary["reason"] = f"{first_reason}; kept original model"
+            return summary
+        legacy_fn = getattr(sw_table, "normalize_legacy", None)
+        if not callable(legacy_fn):
+            lreason = "sw_table.normalize_legacy unavailable"
+            summary["attempts"].append({
+                "strategy": "legacy_extrusion", "reject_reason": lreason,
+                "history_reason": "legacy candidate not run (normalize_legacy missing)",
+                "replay_status": "not_run",
+            })
+            shutil.copyfile(original, out / "model.mitcad")
+            summary["after"], summary["changed"] = "solid_only", False
+            summary["reason"] = f"{first_reason}; {lreason}; kept original model"
+            return summary
+        try:
+            lblob, ldeclared = legacy_fn(sample.read_bytes())
+            summary["legacy_normalized"] = int(ldeclared)
+        except Exception as exc:
+            ltimeout = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+            lreason = f"normalize_legacy error ({type(exc).__name__}): {exc}"
+            summary["attempts"].append({
+                "strategy": "legacy_extrusion", "reject_reason": lreason,
+                "history_reason": "legacy normalize raised before candidate replay",
+                "replay_status": "timeout" if ltimeout else "not_run",
+            })
+            shutil.copyfile(original, out / "model.mitcad")
+            summary["after"], summary["changed"] = "solid_only", False
+            summary["reason"] = f"{first_reason}; {lreason}; kept original model"
+            return summary
+        if not lblob or summary["legacy_normalized"] <= 0:
+            lreason = f"legacy normalize matched nothing (declared={summary['legacy_normalized']})"
+            summary["attempts"].append({
+                "strategy": "legacy_extrusion", "reject_reason": lreason,
+                "history_reason": "legacy candidate not run (legacy match count 0)",
+                "replay_status": "not_run",
+            })
+            shutil.copyfile(original, out / "model.mitcad")
+            summary["after"], summary["changed"] = "solid_only", False
+            summary["reason"] = f"{first_reason}; {lreason}; kept original model"
+            return summary
+        meta2 = {}
+        try:
+            with tempfile.TemporaryDirectory(prefix="recover_v02_legacy_") as td:
+                tpath = Path(td)
+                (tpath / "sample.sldprt").write_bytes(lblob)
+                lwhy = _verify_candidate(Path(cli_arg), tpath, out, timeout, base or {},
+                                         legacy=True, meta=meta2)
+                if lwhy is None:
+                    shutil.copyfile(tpath / "candidate.mitcad", out / "model.mitcad")
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            meta2["timeout"] = True
+            lwhy = f"legacy candidate verification timeout ({type(exc).__name__}): {exc}"
+        except Exception as exc:
+            lwhy = f"legacy candidate recovery error ({type(exc).__name__}): {exc}"
+        summary["attempts"].append({
+            "strategy": "legacy_extrusion", "reject_reason": lwhy,
+            "history_reason": meta2.get("history_reason") or "legacy replay did not report history",
+            "replay_status": "timeout" if meta2.get("timeout") else meta2.get("replay_status", "not_run"),
+        })
+        if lwhy is None:
+            summary["after"], summary["changed"] = "parametric", True
+            summary["strategy"] = "legacy_extrusion"
+            summary["reason"] = (f"upgraded solid_only to parametric via legacy extrusion normalization "
+                                 f"(legacy_normalized={summary['legacy_normalized']})")
+        else:
+            shutil.copyfile(original, out / "model.mitcad")
+            summary["after"], summary["changed"] = "solid_only", False
+            summary["reason"] = f"{first_reason}; legacy candidate rejected: {lwhy}; kept original model"
         return summary
     except Exception as exc:
         summary["before"] = summary["after"] = "failed"
