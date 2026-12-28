@@ -1,12 +1,12 @@
 # LiteCAD-AI
 
-LiteCAD-AI 使用 [MitCad](https://github.com/mitcad/Mitcad) 创建参数化底板，也能将 SOLIDWORKS 零件（`.sldprt`）导入为 `.mitcad` 模型，尝试恢复可编辑特征。V0.3 支持用一份 JSON 请求依次建模、查询参数和修改尺寸。
+LiteCAD-AI 是基于 [MitCad](https://github.com/mitcad/Mitcad) 修改的参数化 CAD 工具。V0.4 提供 Windows 原生桌面界面和 AI 对话侧栏。也可通过 JSON 命令创建参数化底板、导入 SOLIDWORKS 零件（`.sldprt`）、尝试恢复特征并修改尺寸。
 
-工具在副本上操作，保留输入文件。当前仅支持部分特征和数值型毫米参数，无法写回原生 `.sldprt`。
+命令行恢复工具在副本上操作，保留输入文件。当前仅支持部分特征和数值型毫米参数，无法写回原生 `.sldprt`。
 
 ## 快速开始
 
-在 Windows x64 上使用 Python 3.10 或更新版本。脚本只依赖 Python 标准库和独立的 `mitcad-cli`，无需安装 Python 第三方包。
+在 Windows x64 上使用 Python 3.10 或更新版本，无需安装 Python 第三方包。只使用命令行时可以跳过桌面插件构建。
 
 在项目根目录打开 PowerShell，运行以下命令下载并校验 MitCad v0.97.0 官方 Windows 便携包（约 606 MB）。下载和解压目录为 `local/runtime/`。如果已有对应版本的 `mitcad-cli.exe`，可直接将其完整路径赋给 `$cli`。
 
@@ -15,6 +15,20 @@ $cli = python tools/prepare_mitcad.py
 if ($LASTEXITCODE -ne 0) { throw 'MitCad 准备失败' }
 & $cli --version
 ```
+
+### 启动 LiteCAD-AI 桌面版
+
+首次从源码构建时，先运行上面的准备脚本，保留完整便携包目录。打开已配置 MSVC 2022 x64 和 Windows SDK 的开发者终端，进入项目根目录，将 Qt 路径换成本机 Qt 6.10.0 MSVC 2022 x64 开发包的路径。
+
+```powershell
+python tools/desktop.py --build --qt-root "C:\Qt\6.10.0\msvc2022_64"
+python tools/desktop.py --version
+python tools/desktop.py
+```
+
+构建一次后，双击 [LiteCAD-AI.cmd](LiteCAD-AI.cmd) 即可启动，也可将一个模型拖到该文件上。按 `Ctrl+O` 打开模型，按 `Ctrl+Shift+L` 显示或隐藏 AI 对话侧栏。使用对话建模前，请在侧栏连接并登录受支持的助手。只有在确认可向所选服务提供相关设计内容后才发送消息。
+
+桌面版通过 Qt 样式插件加载本项目的界面。窗口和“帮助 → 关于 LiteCAD-AI”使用 [VERSION](VERSION) 中的版本号。插件和独立偏好设置位于 `local/desktop/`，运行时仍使用原有 `.mitcad` 格式。直接运行上游 `mitcad.exe` 会启动原版界面。桌面版直接打开 SLDPRT 时使用上游导入器。如需 LiteCAD-AI 的额外恢复检查，请先运行下方的 `recover`，再打开输出的 `model.mitcad`。
 
 ### 用 JSON 创建四孔底板并改厚
 
@@ -121,4 +135,4 @@ Copyright © 2026 XiaoLaoHus
 
 LiteCAD-AI 自有源码和文档采用 [MIT 许可证](LICENSE)。你可以使用、修改、分发或商用本项目。分发副本或实质性部分时，请保留版权声明和许可声明。本项目按原样提供，不作任何担保。
 
-本项目使用 **MitCad v0.97.0** 的命令行程序完成零件导入、特征重建、参数修改和几何检查。感谢 MitCad 贡献者。MitCad 作为独立外部程序运行，本仓库不包含其源码或二进制程序。MitCad 沿用上游 MIT 许可证，相关版权声明、许可原文和第三方依赖说明见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+本项目基于 **MitCad v0.97.0** 的桌面程序定制界面，并使用其命令行程序完成零件导入、特征重建、参数修改和几何检查。感谢 MitCad 贡献者。上游程序单独下载，沿用上游 MIT 许可证，相关版权声明、许可原文和第三方依赖说明见 [第三方声明](THIRD_PARTY_NOTICES.md)。
