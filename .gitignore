@@ -1,0 +1,21 @@
+# Local runtime and CAD data
+/local/
+*.sldprt
+*.mitcad
+*.step
+*.stp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Build outputs
+/build/
+/out/
+/target/
+
+# Local IDE settings
+/.vs/
+/.idea/
+/CMakeUserPresets.json
